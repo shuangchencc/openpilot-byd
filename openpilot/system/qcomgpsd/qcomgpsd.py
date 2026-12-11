@@ -15,6 +15,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.gpio import gpio_init, gpio_set
 from openpilot.common.utils import retry
 from openpilot.common.time_helpers import system_time_valid
+from openpilot.system.car_clock import CAR_CLOCK_UNCERTAINTY_MS, TIME_SOURCE_CAR, time_source
 from openpilot.common.hardware.comma.pins import GPIO
 from openpilot.common.serial import Serial
 from openpilot.common.swaglog import cloudlog
@@ -86,13 +87,23 @@ def try_setup_logs(diag, logs):
   return setup_logs(diag, logs)
 
 AT_PORT = "/dev/modem_at0"
+# Song PLUS: AGNOS 12.4 has no modem_at0 link (AGNOS 17's udev rules add it). There the EG25's AT
+# port is USB interface 2, ttyUSB2 (0 = DIAG, which ModemDiag opens as ttyUSB0; 1 = NMEA; 3 = PPP).
+# The stack the device shipped with reached it through ModemManager. Upstream's modem process, which stopped ModemManager on
+# AGNOS 12, is gone (#39149), so our launcher stops it before the manager starts.
+AT_PORT_AGNOS12 = "/dev/ttyUSB2"
 AT_LOCK = "/dev/shm/modem.lock"  # shared with modem.py and LPA
 
+
+def at_port() -> str:
+  return AT_PORT if os.path.exists(AT_PORT) else AT_PORT_AGNOS12
+
+
 @retry(attempts=5, delay=1.0)
-def at_cmd(cmd: str) -> str:
+def at_cmd(cmd: str, report_errors: bool = True) -> str:
   with os.fdopen(os.open(AT_LOCK, os.O_CREAT | os.O_RDWR, 0o666), "r+") as lock:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-    with Serial(AT_PORT, baudrate=115200, timeout=5) as ser:
+    with Serial(at_port(), baudrate=115200, timeout=5) as ser:
       ser.reset_input_buffer()
       ser.write(f"{cmd}\r".encode())
       lines = []
@@ -102,6 +113,10 @@ def at_cmd(cmd: str) -> str:
           raise RuntimeError(f"AT command timeout: {cmd}")
         line = line.decode('utf-8', errors='replace').strip()
         if line in ("OK", "ERROR") or line.startswith("+CME ERROR"):
+          # Song PLUS: a refused command used to pass silently. It still does not raise
+          # (callers go on as before), but it is logged. report_errors=False is for polling.
+          if line != "OK" and report_errors:
+            cloudlog.error(f"qcomgpsd: AT command refused: {cmd} -> {line}")
           break
         if line and line != cmd:
           lines.append(line)
@@ -132,7 +147,13 @@ def setup_quectel(diag: ModemDiag):
 
   if system_time_valid():
     time_str = datetime.datetime.now(datetime.UTC).replace(tzinfo=None).strftime("%Y/%m/%d,%H:%M:%S")
-    at_cmd(f"AT+QGPSXTRATIME=0,\"{time_str}\",1,1,1000")
+    # Song PLUS: a time taken from the car's clock is good to ~15 s, not 1 s (system/car_clock.py)
+    source = time_source()
+    uncertainty_ms = CAR_CLOCK_UNCERTAINTY_MS if source == TIME_SOURCE_CAR else 1000
+    cloudlog.warning(f"qcomgpsd: injecting the time, source {source or 'system'}, uncertainty {uncertainty_ms} ms")
+    at_cmd(f"AT+QGPSXTRATIME=0,\"{time_str}\",1,1,{uncertainty_ms}")
+  else:
+    cloudlog.warning("qcomgpsd: system time not valid yet, no time injected")
 
   at_cmd("AT+QGPSCFG=\"outport\",\"usbnmea\"")
   at_cmd("AT+QGPS=1")
@@ -166,12 +187,12 @@ def teardown_quectel(diag):
 
 def wait_for_modem():
   cloudlog.warning("waiting for modem to come up")
-  while not os.path.exists(AT_PORT):
+  while not os.path.exists(at_port()):
     time.sleep(0.5)
   # wait until the modem GNSS subsystem responds
   while True:
     try:
-      resp = at_cmd("AT+QGPS?")
+      resp = at_cmd("AT+QGPS?", report_errors=False)
       if "+QGPS:" in resp:
         return
     except Exception:

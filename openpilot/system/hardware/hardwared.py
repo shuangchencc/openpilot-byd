@@ -366,6 +366,10 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     startup_conditions["not_flashing_chestnut"] = not chestnut.flashing
 
+    # ensure device is fully booted. Kept on this device (AGNOS 12.4): upstream dropped this gate with #39351 once AGNOS 20
+    # took care of it; here encoderd can still start before the encoder (msm_vidc) is up after a cold start.
+    startup_conditions["device_booted"] = startup_conditions.get("device_booted", False) or HARDWARE.booted()
+
     # if the temperature enters the danger zone, go offroad to cool down
     onroad_conditions["device_temp_good"] = thermal_status < ThermalStatus.critical
     extra_text = f"{offroad_comp_temp:.1f}C"

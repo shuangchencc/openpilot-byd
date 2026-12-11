@@ -798,3 +798,7 @@ msgstr[1] "{} 分钟前"
 msgid "✓ SUBSCRIBED"
 msgstr "✓ 已订阅"
 
+# Song PLUS: every character of the Chinese alert texts in selfdrive/selfdrived/events.py. The UI
+# loads the zh-CHS font with the characters of this file only (system/ui/lib/application.py fallback_font), so
+# the ones no translation above uses would draw as '?'. Checked by selfdrive/selfdrived/tests/test_zh_alerts.py.
+# 中为件停准动发后向启备好始已度开接新方时未本检止温火热熄版盘管系终统自设请车转软过通重高，

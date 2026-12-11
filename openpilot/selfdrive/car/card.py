@@ -20,6 +20,8 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
+from openpilot.selfdrive.selfdrived.lat_key import songplus_lat_key, BYD_SAFETY_SONG_PLUS, BYD_SAFETY_LAT_KEY
+from openpilot.selfdrive.controls.lib.songplus_follow import DistanceLink
 
 REPLAY = "REPLAY" in os.environ
 
@@ -27,6 +29,19 @@ EventName = log.OnroadEvent.EventName
 
 # forward
 carlog.addHandler(ForwardingHandler(cloudlog))
+
+
+def songplus_alpha_long(environ) -> bool:
+  """Song PLUS: may openpilot do the longitudinal control in this launch?
+
+  Only when the launcher says so, and only together with its switch that allows control at all
+  (the tokens "allow-control" and "alpha-long" in the launcher's one-shot flag file, or in the
+  persistent one). No param can turn it on: the AlphaLongitudinalEnabled param is not read,
+  because the settings show no toggle for it on this car (alphaLongitudinalAvailable is False)
+  and a value left in it would otherwise do so silently.
+  What it turns on is opendbc's SongPlusLongitudinal: openpilot may lower the stock ACC's request.
+  """
+  return environ.get("SONGPLUS_ALLOW_CONTROL") == "1" and environ.get("SONGPLUS_ALPHA_LONG") == "1"
 
 
 def obd_callback(params: Params) -> ObdCallback:
@@ -90,7 +105,9 @@ class Car:
         if len(can.can) > 0:
           break
 
-      alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
+      alpha_long_allowed = songplus_alpha_long(os.environ)
+      if alpha_long_allowed:
+        cloudlog.error("SONGPLUS_ALPHA_LONG=1 with SONGPLUS_ALLOW_CONTROL=1: openpilot longitudinal in this launch")
 
       cached_params = None
       cached_params_raw = self.params.get("CarParamsCache")
@@ -110,9 +127,27 @@ class Car:
       self.RI = RI
 
     self.CP.alternativeExperience = 0
+    # Song PLUS closed-course switch. The port ships dashcamOnly=True
+    # (opendbc byd/interface.py), so this tree never controls the car. For an owner-authorized
+    # closed-course test, the launcher consumes the one-shot flag /data/allow-control-once
+    # and sets this variable for that ONE launch; it unsets it otherwise, so any restart or reboot
+    # is passive again. Note what clearing it means on this car: pcmCruise is True, so openpilot
+    # engages, and steers, as soon as the stock ACC engages.
+    if os.environ.get("SONGPLUS_ALLOW_CONTROL") == "1" and self.CP.dashcamOnly:
+      cloudlog.error("SONGPLUS_ALLOW_CONTROL=1: dashcamOnly cleared for this launch only; "
+                     "openpilot will engage with the stock ACC")
+      self.CP.dashcamOnly = False
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
     controller_available = self.CI.CC is not None and openpilot_enabled_toggle and not self.CP.dashcamOnly
     self.CP.passive = not controller_available or self.CP.dashcamOnly
+    # Song PLUS lateral key (selfdrived/lat_key.py): the panda bit is set only for a launch that asks
+    # for it, and selfdrived reads it back from CarParams. Also in a launch with
+    # openpilot longitudinal: an engagement by the key is then steering only, in panda (byd_lat_only:
+    # no ACC_CMD) and in controlsd (lat_key.KeyEngagement: no longActive).
+    if songplus_lat_key(os.environ) and not self.CP.passive and self.CP.brand == "byd" and \
+       (self.CP.safetyConfigs[0].safetyParam & BYD_SAFETY_SONG_PLUS):
+      self.CP.safetyConfigs[0].safetyParam |= BYD_SAFETY_LAT_KEY
+      cloudlog.error("SONGPLUS_LAT_KEY=1 with SONGPLUS_ALLOW_CONTROL=1: the custom key engages lateral control alone")
     if self.CP.passive:
       safety_config = structs.CarParams.SafetyConfig()
       safety_config.safetyModel = structs.CarParams.SafetyModel.noOutput
@@ -151,6 +186,9 @@ class Car:
     self.params.put("CarParamsPersistent", cp_bytes)
 
     self.v_cruise_helper = VCruiseHelper(self.CP)
+    # Song PLUS with openpilot longitudinal: the stock distance setting chooses one of four following levels; card
+    # writes it to /data/songplus-follow.json for the planner and the screen (controls/lib/songplus_follow.py)
+    self.distance_link = DistanceLink(self.CP)
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
@@ -166,6 +204,7 @@ class Car:
 
     # Update carState from CAN
     CS = self.CI.update(can_list)
+    self.distance_link.update(getattr(self.CI.CS, "acc_set_distance", 0))
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)
@@ -250,6 +289,15 @@ class Car:
                    self.sm.seen['onroadEvents'])
     if not self.CP.passive and initialized:
       self.controls_update(CS, self.sm['carControl'])
+    elif self.CP.passive and initialized and not self.initialized_prev:
+      # A passive (dashcam) car never reaches controls_update(), which is the only other place
+      # ControlsReady is set, and pandad waits for it before it applies CP.safetyConfigs
+      # (panda_safety.cc fetchCarParams). Without this the panda stays in ELM327 for the whole
+      # drive instead of the noOutput this file configured above: measured in the car,
+      # safetyModel elm327/1 with ControlsReady absent 3.5 minutes after start.
+      # ELM327 still lets 8-byte frames to the diagnostic addresses through; noOutput lets
+      # nothing through. CI.init() is deliberately not called here: it may transmit.
+      self.params.put_bool("ControlsReady", True)
 
     self.initialized_prev = initialized
     self.CS_prev = CS

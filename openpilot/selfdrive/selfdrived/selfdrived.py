@@ -20,6 +20,7 @@ from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
+from openpilot.selfdrive.selfdrived.lat_key import LatKey
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 
@@ -44,6 +45,9 @@ AlertLevel = log.DriverMonitoringState.AlertLevel
 MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+# Song PLUS: processes whose exit must not block engagement. Still logged as process_not_running.
+# dos_fan_keeper: the dos returns the fan to its 30 % fallback by itself
+NONCRITICAL_PROCESSES = {"dos_fan_keeper"}
 
 
 class SelfdriveD:
@@ -79,12 +83,23 @@ class SelfdriveD:
     self.sensor_packets = ["accelerometer", "gyroscope"]
     self.camera_packets = ["narrowRoadCameraState", "cabinCameraState", "wideRoadCameraState"]
 
+    # Hardware built without a cabin camera never publishes cabinCameraState, so requiring
+    # it would mean a permanent cameraMalfunction NO_ENTRY. Dropping it from the required
+    # set does not drop driver monitoring: dmonitoringd still runs and lands on the
+    # wheeltouch policy, which is what upstream already does when the camera cannot see a
+    # face. See CabinCameraMissing in params_keys.h.
+    self.cabin_camera_missing = self.params.get_bool("CabinCameraMissing")
+    if self.cabin_camera_missing:
+      self.camera_packets.remove("cabinCameraState")
+
     # TODO: de-couple selfdrived with card/conflate on carState without introducing controls mismatches
     self.car_state_sock = messaging.sub_sock('carState', timeout=20)
 
     ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan']
+    if SIMULATION or self.cabin_camera_missing:
+      ignore += ['cabinCameraState']
     if SIMULATION:
-      ignore += ['cabinCameraState', 'managerState']
+      ignore += ['managerState']
     if REPLAY:
       # no vipc in replay will make them ignored anyways
       ignore += ['narrowRoadCameraState', 'wideRoadCameraState']
@@ -131,7 +146,18 @@ class SelfdriveD:
     self.startup_cruise_checked = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
+    # Song PLUS closed-course switch: this car has no cabin camera
+    # and torque-based hands-on detection was rejected, so for an authorized closed-course launch
+    # driver monitoring is off. The launcher sets this only for the one launch that consumes
+    # /data/allow-control-once (with "dm-off" in it); any restart or reboot has DM on again.
+    self.dm_disabled = os.environ.get("SONGPLUS_DM_OFF") == "1"
+    if self.dm_disabled:
+      cloudlog.error("SONGPLUS_DM_OFF=1: driver monitoring alerts and lockout are OFF for this launch only")
     self.state_machine = StateMachine()
+    # Song PLUS: the custom key engages lateral control alone (lat_key.py); off unless card set it
+    self.lat_key = LatKey(self.CP)
+    if self.lat_key.on:
+      cloudlog.error("Song PLUS lateral key ON: a short press of the custom key engages lateral control without the ACC")
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     # Determine startup event
@@ -214,8 +240,8 @@ class SelfdriveD:
     if not self.CP.pcmCruise and CS.vCruise > 250 and resume_pressed:
       self.events.add(EventName.resumeBlocked)
 
-    # Handle DM
-    if not self.CP.notCar:
+    # Handle DM (skipped only for a closed-course launch, see self.dm_disabled)
+    if not self.CP.notCar and not self.dm_disabled:
       # Block engaging until lockout times out or ignition reset
       if self.sm['driverMonitoringState'].lockout and not self.dm_lockout_set:
         self.params.put_bool("DriverTooDistracted", True)
@@ -259,10 +285,15 @@ class SelfdriveD:
         (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
 
-      # Audible alert when stock cruise was already on at startup, since openpilot will cancel it
+      # Song PLUS lateral key: after the brake rule, which it may set aside
+      self.lat_key.update(self.events, CS, self.enabled)
+
+      # Audible alert when stock cruise was already on at startup, since openpilot will cancel it.
+      # Not on the Song PLUS: it never sends the cancel button (BydFlags.NO_CANCEL_BUTTON), so the alert would be false.
       if not self.startup_cruise_checked:
         self.startup_cruise_checked = True
-        if CS.cruiseState.enabled and not self.events.contains(ET.ENABLE) and not REPLAY:
+        if CS.cruiseState.enabled and not self.events.contains(ET.ENABLE) and not REPLAY and \
+           self.CP.carFingerprint != "BYD_SONG_PLUS_DMI_23":
           self.events.add(EventName.startupCruiseCanceled)
 
     # Create events for temperature, disk space, and memory
@@ -364,7 +395,7 @@ class SelfdriveD:
       if not_running != self.not_running_prev:
         cloudlog.event("process_not_running", not_running=not_running, error=True)
       self.not_running_prev = not_running
-    if self.sm.recv_frame['managerState'] and not_running:
+    if self.sm.recv_frame['managerState'] and (not_running - NONCRITICAL_PROCESSES):
       self.events.add(EventName.processNotRunning)
     else:
       if not SIMULATION and not self.rk.lagging:
@@ -448,7 +479,10 @@ class SelfdriveD:
         self.events.add(EventName.steerSaturated)
 
     # Check for FCW
-    stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25
+    # BYD (Song PLUS): openpilot longitudinal only ever lowers the stock ACC's request, so the stock ACC still does
+    # the braking, and the model's FCW stays held back while the car brakes hard, as without openpilot longitudinal
+    stock_long_brakes = not self.CP.openpilotLongitudinalControl or self.CP.brand == "byd"
+    stock_long_is_braking = self.enabled and stock_long_brakes and CS.aEgo < -1.25
     model_fcw = self.sm['modelV2'].meta.hardBrakePredicted and not CS.brakePressed and not stock_long_is_braking
     planner_fcw = self.sm['longitudinalPlan'].fcw and self.enabled
     if (planner_fcw or model_fcw) and not self.CP.notCar:
@@ -568,6 +602,7 @@ class SelfdriveD:
     self.update_events(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
+      self.lat_key.after_state_machine(self.enabled)
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)

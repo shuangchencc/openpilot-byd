@@ -4,12 +4,14 @@ import math
 import os
 from enum import IntEnum
 from collections.abc import Callable
+from functools import cache
 
 from openpilot.cereal import log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.git import get_short_branch
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.locationd.calibrationd import MIN_SPEED_FILTER
 from openpilot.common.hardware import HARDWARE
@@ -66,6 +68,9 @@ class Events:
     if static:
       bisect.insort(self.static_events, event_name)
     bisect.insort(self.events, event_name)
+
+  def remove(self, event_name: int) -> None:
+    self.events = [e for e in self.events if e != event_name]
 
   def clear(self) -> None:
     self.event_counters = {k: (v + 1 if k in self.events else 0) for k, v in self.event_counters.items()}
@@ -248,7 +253,15 @@ def startup_master_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubM
   if "REPLAY" in os.environ:
     branch = "replay"
 
-  return StartupAlert("WARNING: This branch is not tested", branch, alert_status=AlertStatus.userPrompt)
+  return StartupAlert(*startup_master_texts(branch), alert_status=AlertStatus.userPrompt)
+
+
+def startup_master_texts(branch: str) -> tuple[str, str]:
+  if ui_language() == "zh-CHS":
+    # Song PLUS: with the UI in Chinese, say it in Chinese; a branch name tells the driver nothing.
+    # Every character is in app_zh-CHS.po, so the UI's Chinese fallback font has the glyphs.
+    return "请始终准备好接管", "本软件为开发版本"
+  return "WARNING: This branch is not tested", branch
 
 def below_engage_speed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   return NoEntryAlert(f"Drive above {get_display_speed(CP.minEnableSpeed, metric)} to engage")
@@ -339,10 +352,7 @@ def paramsd_invalid_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.Sub
   return NoEntryAlert(alert_text_1=title, alert_text_2=text)
 
 def overheat_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
-  cpu = max(sm['deviceState'].cpuTempC, default=0.)
-  gpu = max(sm['deviceState'].gpuTempC, default=0.)
-  temp = max((cpu, gpu, sm['deviceState'].memoryTempC))
-  return NormalPermanentAlert("System Overheated", f"{temp:.0f} °C")
+  return NormalPermanentAlert(overheat_text(), f"{device_temp(sm):.0f} °C")
 
 
 def low_memory_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -391,6 +401,130 @@ def invalid_lkas_setting_alert(CP: car.CarParams, CS: car.CarState, sm: messagin
   elif CP.brand == "nissan":
     text = "Disable your car's stock LKAS to engage"
   return NormalPermanentAlert("Invalid LKAS setting", text)
+
+
+# ********** Song PLUS: the EPS comes up with lane keeping already aborted **********
+# About one car start in ten the EPS reports lane keeping aborted (0x1FC LKA_STATE 3, code 6) from its very first
+# frame, with another stack as well as ours. At that point the device has not sent anything: the harness relay is
+# still in pass-through and the car bus shows no CAN errors. It stays aborted until the car is switched off and on.
+# When the fault is there from the start of a drive, say so in the driver's language while the car is still parked,
+# so the restart happens before setting off. A fault that first appears later, or while moving, keeps the stock
+# text: an abort while steering (e.g. the driver fought the command) has a different cause.
+STEER_FAULT_STARTUP_WINDOW = 60.  # s since selfdrived started
+STEER_FAULT_NEW_EPISODE_GAP = 1.  # s without the event: the next one is a new episode
+STEER_FAULT_SOUND_TIME = 5.  # s: chime once at the start of the episode, not again after every other alert
+
+
+class SteerFaultStartup:
+  """Alert callbacks run every frame while their event is active, so the first frame of an episode is seen here."""
+  def __init__(self):
+    self.first_frame = -1
+    self.last_frame = -1
+    self.moving_at_first = False
+
+  def update(self, CS: car.CarState, sm: messaging.SubMaster) -> None:
+    if sm.frame == self.last_frame:  # the PERMANENT and NO_ENTRY callbacks of the same frame
+      return
+    if self.last_frame < 0 or (sm.frame - self.last_frame) * DT_CTRL > STEER_FAULT_NEW_EPISODE_GAP:
+      self.first_frame = sm.frame
+      self.moving_at_first = CS.vEgo > 1.
+    self.last_frame = sm.frame
+
+  def at_startup(self) -> bool:
+    return 0 <= self.first_frame * DT_CTRL < STEER_FAULT_STARTUP_WINDOW and not self.moving_at_first
+
+  def chime(self) -> bool:
+    return (self.last_frame - self.first_frame) * DT_CTRL < STEER_FAULT_SOUND_TIME
+
+
+steer_fault_startup = SteerFaultStartup()
+
+
+@cache
+def ui_language() -> str:
+  # read like system/ui/lib/multilang.py does (older settings store "main_<code>")
+  try:
+    return str(Params().get("LanguageSetting") or "en").removeprefix("main_")
+  except Exception:
+    return "en"
+
+
+def steer_startup_texts() -> tuple[str, str]:
+  if ui_language() == "zh-CHS":
+    # Every character must be in app_zh-CHS.po and in the zh-CHS font (tests/test_zh_alerts.py checks both).
+    # The body: no start with the wheel clearly turned around power-up has come up aborted (0 of 40), against about
+    # one in four with the wheel untouched, so: restart, turning the wheel.
+    return "转向系统启动自检未通过", "请熄火重启，启动时转动方向盘"
+  return "Steering Self-Test Failed", "Switch the car off and on again"
+
+
+# Song PLUS: an EPS abort while driving (e.g. code 2 after a long light push against the command) also latches
+# until the car is switched off and on, so say that in the driver's language.
+STEER_ABORT_ZH = ("转向系统已中止", "请停车熄火后重新启动")
+
+
+def steer_abort_zh(CP: car.CarParams) -> bool:
+  return CP.brand == "byd" and ui_language() == "zh-CHS"
+
+
+def steer_unavailable_immediate_disable_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if steer_abort_zh(CP):
+    # ImmediateDisableAlert with the cause as the title: same colour, size, priority, sound and duration
+    return Alert(*STEER_ABORT_ZH, AlertStatus.critical, AlertSize.full, Priority.HIGHEST,
+                 VisualAlert.steerRequired, AudibleAlert.warningImmediateSystem, 4.)
+  return ImmediateDisableAlert("LKAS Fault: Restart the Car")
+
+
+def steer_unavailable_permanent_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  steer_fault_startup.update(CS, sm)
+  if CP.brand == "byd" and steer_fault_startup.at_startup():
+    text1, text2 = steer_startup_texts()
+    sound = AudibleAlert.prompt if steer_fault_startup.chime() else AudibleAlert.none
+    return Alert(text1, text2, AlertStatus.userPrompt, AlertSize.mid, Priority.LOW, VisualAlert.none, sound, .2)
+  if steer_abort_zh(CP):
+    # stays up for the rest of the drive: one line in the small banner, like the stock text
+    return NormalPermanentAlert("，".join(STEER_ABORT_ZH))
+  return NormalPermanentAlert("LKAS Fault: Restart the car to engage")
+
+
+def steer_unavailable_no_entry_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  steer_fault_startup.update(CS, sm)
+  if CP.brand == "byd" and steer_fault_startup.at_startup():
+    text1, text2 = steer_startup_texts()
+    return NoEntryAlert(text2, alert_text_1=text1)
+  if steer_abort_zh(CP):
+    return NoEntryAlert(STEER_ABORT_ZH[1], alert_text_1=STEER_ABORT_ZH[0])
+  return NoEntryAlert("LKAS Fault: Restart the Car")
+
+
+# ********** Song PLUS: device temperature in Chinese **********
+# fanMalfunction is raised when peripheralState's fan rpm is < 500 while hardwared asks for > 50 % for 15 s. On this
+# device peripheralState comes from the red panda, which has no fan and always reports 0 rpm, so the event really
+# means "hardwared has wanted more than 50 % fan for 15 s", i.e. the device is hot (above ~80 °C). The real fan is
+# on the internal dos (system/hardware/dos_fan_keeper.py). So the Chinese text states the temperature and makes no
+# claim about the fan.
+def device_temp(sm: messaging.SubMaster) -> float:
+  cpu = max(sm['deviceState'].cpuTempC, default=0.)
+  gpu = max(sm['deviceState'].gpuTempC, default=0.)
+  return max((cpu, gpu, sm['deviceState'].memoryTempC))
+
+
+def fan_malfunction_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if ui_language() == "zh-CHS":
+    return NormalPermanentAlert("设备温度高", f"{device_temp(sm):.0f} °C")
+  return NormalPermanentAlert("Fan Malfunction", "Contact comma.ai/support")
+
+
+def overheat_text() -> str:
+  return "设备过热" if ui_language() == "zh-CHS" else "System Overheated"
+
+
+def overheat_soft_disable_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  return soft_disable_alert(overheat_text())(CP, CS, sm, metric, soft_disable_time, personality)
+
+
+def overheat_no_entry_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  return NoEntryAlert(overheat_text())
 
 
 
@@ -643,7 +777,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   # Thrown when the fan is driven at >50% but is not rotating
   EventName.fanMalfunction: {
-    ET.PERMANENT: NormalPermanentAlert("Fan Malfunction", "Contact comma.ai/support"),
+    ET.PERMANENT: fan_malfunction_alert,
   },
 
   # Camera is not outputting frames
@@ -812,8 +946,8 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   EventName.overheat: {
     ET.PERMANENT: overheat_alert,
-    ET.SOFT_DISABLE: soft_disable_alert("System Overheated"),
-    ET.NO_ENTRY: NoEntryAlert("System Overheated"),
+    ET.SOFT_DISABLE: overheat_soft_disable_alert,
+    ET.NO_ENTRY: overheat_no_entry_alert,
   },
 
   EventName.wrongGear: {
@@ -959,9 +1093,9 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.steerUnavailable: {
-    ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("LKAS Fault: Restart the Car"),
-    ET.PERMANENT: NormalPermanentAlert("LKAS Fault: Restart the car to engage"),
-    ET.NO_ENTRY: NoEntryAlert("LKAS Fault: Restart the Car"),
+    ET.IMMEDIATE_DISABLE: steer_unavailable_immediate_disable_alert,
+    ET.PERMANENT: steer_unavailable_permanent_alert,
+    ET.NO_ENTRY: steer_unavailable_no_entry_alert,
   },
 
   EventName.reverseGear: {

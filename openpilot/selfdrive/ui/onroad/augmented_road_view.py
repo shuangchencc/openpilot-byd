@@ -4,10 +4,12 @@ from openpilot.cereal import log
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
-from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
+from openpilot.selfdrive.ui.onroad.alert_renderer import get_alert
+from openpilot.selfdrive.ui.onroad.ar_alert_renderer import ARAlertRenderer
+from openpilot.selfdrive.ui.onroad.ar_feedback_button import FeedbackButton
 from openpilot.selfdrive.ui.onroad.driver_state import DriverStateRenderer
-from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
-from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
+from openpilot.selfdrive.ui.onroad.ar_hud import ARHudRenderer
+from openpilot.selfdrive.ui.onroad.ar_model_renderer import ARModelRenderer
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
@@ -43,10 +45,12 @@ class AugmentedRoadView(CameraView):
     self._cached_matrix: np.ndarray | None = None
     self._content_rect = rl.Rectangle()
 
-    self.model_renderer = ModelRenderer()
-    self._hud_renderer = HudRenderer()
-    self.alert_renderer = AlertRenderer()
+    # Song PLUS AR look: no status border, state lives in the overlays
+    self.model_renderer = ARModelRenderer()
+    self._hud_renderer = ARHudRenderer()
+    self.alert_renderer = ARAlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
+    self._feedback_button = FeedbackButton()   # top left: one tap records a voice note, the next saves it
 
   def _render(self, rect):
     # Only render when system is started to avoid invalid data access
@@ -58,13 +62,8 @@ class AugmentedRoadView(CameraView):
     # Update calibration before rendering
     self._update_calibration()
 
-    # Create inner content area with border padding
-    self._content_rect = rl.Rectangle(
-      rect.x + UI_BORDER_SIZE,
-      rect.y + UI_BORDER_SIZE,
-      rect.width - 2 * UI_BORDER_SIZE,
-      rect.height - 2 * UI_BORDER_SIZE,
-    )
+    # Full-bleed camera: the AR overlays carry the engagement state instead of a coloured border
+    self._content_rect = rl.Rectangle(rect.x, rect.y, rect.width, rect.height)
 
     # Enable scissor mode to clip all rendering within content rectangle boundaries
     # This creates a rendering viewport that prevents graphics from drawing outside the border
@@ -80,7 +79,10 @@ class AugmentedRoadView(CameraView):
 
     # Draw all UI overlays
     self.model_renderer.render(self._content_rect)
+    # an alert banner owns the top centre: the lane position slider stays hidden while one is up
+    self._hud_renderer.alert_shown = get_alert(ui_state.sm) is not None
     self._hud_renderer.render(self._content_rect)
+    self._feedback_button.render(self._content_rect, (self._hud_renderer._font_bold,))
     self.alert_renderer.render(self._content_rect)
     self.driver_state_renderer.render(self._content_rect)
 
@@ -90,12 +92,18 @@ class AugmentedRoadView(CameraView):
     # End clipping region
     rl.end_scissor_mode()
 
-    # Draw colored border based on driving state
-    self._draw_border(rect)
-
-  def _handle_mouse_press(self, _):
+  def _handle_mouse_press(self, mouse_pos):
+    # the feedback button and the lane position slider take their own touches; anywhere else toggles the sidebar
+    if self._feedback_button.handle_press(mouse_pos):
+      return
+    if self._hud_renderer.handle_press(mouse_pos):
+      return
     if self._click_callback is not None:
       self._click_callback()
+
+  def _handle_mouse_event(self, mouse_event):
+    # moves and the lift of a finger that started on the slider
+    self._hud_renderer.handle_event(mouse_event)
 
   def _handle_mouse_release(self, _):
     # We only call click callback on press

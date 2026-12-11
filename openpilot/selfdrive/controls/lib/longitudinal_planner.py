@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import time
+
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
@@ -9,6 +11,9 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.selfdrive.controls.lib.e2e_gate import E2EGate
+from openpilot.selfdrive.controls.lib.long_switch import LongSwitch
+from openpilot.selfdrive.controls.lib.songplus_follow import FollowLevel, FollowProfile, profile as follow_profile
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -39,6 +44,28 @@ class LongitudinalPlanner:
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
+    # BYD Song PLUS: the model's own acceleration only before a big curve or a planned stop (e2e_gate.py).
+    # When the gate is closed the e2e candidate is dropped whole, CurveSpeed's offset included.
+    self.e2e_gate = E2EGate(dt) if CP.carFingerprint == "BYD_SONG_PLUS_DMI_23" else None
+    # ... unless the screen switch is on its 自动速度 position (Autospeed, long_switch.py): then the
+    # model's own acceleration always takes part in the minimum, as upstream has it. Read here, by the planner itself.
+    self.autospeed_switch: LongSwitch | None = None
+    self.autospeed: bool | None = None   # None until the first step has logged the position
+    if self.e2e_gate is not None and CP.openpilotLongitudinalControl:
+      try:
+        self.autospeed_switch = LongSwitch()
+      except Exception:
+        cloudlog.exception("songplus autospeed: no screen switch, the e2e gate stays on")
+    # ... and the following distance comes from the stock distance setting, one of four levels (songplus_follow.py).
+    # Without a level the personality decides, as upstream has it.
+    self.follow: FollowLevel | None = None
+    self.follow_level: int | None = None   # the level the last step applied (None: the personality's)
+    self.follow_logged = False             # the first step logs what it applies, later steps every change
+    if self.e2e_gate is not None and CP.openpilotLongitudinalControl:
+      try:
+        self.follow = FollowLevel()
+      except Exception:
+        cloudlog.exception("songplus follow level: no level file reader, the personality decides")
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -48,6 +75,53 @@ class LongitudinalPlanner:
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
     self.j_desired_trajectory = np.zeros(CONTROL_N)
+
+  def _autospeed_on(self) -> bool:
+    """The screen switch's 自动速度 position: on and autospeed. False on any car without it, and for the rest of the
+    drive after any failure to read it (the gate then works as before): this must never stop the planner."""
+    on = False
+    if self.autospeed_switch is not None:
+      try:
+        sw = self.autospeed_switch
+        sw.update(time.monotonic())
+        on = bool(sw.on and sw.autospeed)
+      except Exception:
+        cloudlog.exception("songplus autospeed: the screen switch failed, the e2e gate stays on for this drive")
+        self.autospeed_switch = None
+        on = False
+      if on != self.autospeed:
+        try:
+          why = self.autospeed_switch.why if self.autospeed_switch is not None else "failed"
+          cloudlog.event("songplus autospeed", on=on, why=why)
+        except Exception:
+          pass
+    self.autospeed = on
+    return on
+
+  def _follow_profile(self) -> FollowProfile | None:
+    """The following level's t_follow and jerk factor; None (the personality decides) on any car without the level
+    file, while it holds no level 1..4, and for the rest of the drive after any failure to read it: this must never
+    stop the planner."""
+    level = None
+    if self.follow is not None:
+      try:
+        level = self.follow.update(time.monotonic())
+      except Exception:
+        cloudlog.exception("songplus follow level: reading the level failed, the personality decides for this drive")
+        self.follow = None
+        level = None
+    prof = follow_profile(level)
+    if prof is None:
+      level = None
+    if self.follow is not None and (not self.follow_logged or level != self.follow_level):
+      self.follow_logged = True
+      try:
+        cloudlog.event("songplus follow level applied", level=level,
+                       t_follow=None if prof is None else prof.t_follow, jerk_factor=None if prof is None else prof.jerk_factor)
+      except Exception:
+        pass
+    self.follow_level = level
+    return prof
 
   def update(self, sm):
     v_ego = sm['carState'].vEgo
@@ -80,13 +154,16 @@ class LongitudinalPlanner:
     # No change cost when user is controlling the speed, or when standstill
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
-    self.mpc.set_weights(prev_accel_constraint, personality=personality)
+    follow = self._follow_profile()
+    follow_t = None if follow is None else follow.t_follow
+    self.mpc.set_weights(prev_accel_constraint, personality=personality,
+                         jerk_factor=None if follow is None else follow.jerk_factor)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
+      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality, t_follow=follow_t)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
-      self.mpc.update(None, sm['radarState'], personality=personality)
+      self.mpc.update(None, sm['radarState'], personality=personality, t_follow=follow_t)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
@@ -114,8 +191,12 @@ class LongitudinalPlanner:
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+    # the gate is stepped every time, so that its hold is current when 自动速度 is switched off again
+    autospeed = self._autospeed_on()
+    gate_open = self.e2e_gate is None or self.e2e_gate.update(sm['modelV2'], v_ego)
+    if gate_open or autospeed:
+      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)

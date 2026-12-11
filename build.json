@@ -1,0 +1,1 @@
+{"channel": "songplus-0113", "openpilot": {"version": "0.11.3", "release_notes": "Song PLUS port of openpilot 0.11.3 (upstream master 2b1151b7d0) on AGNOS 12.4", "git_commit": "2b1151b7d0a324cbd26663b15e60bb4d9b102457", "git_origin": "https://github.com/commaai/openpilot.git", "git_commit_date": "'1796857474 2026-12-09 15:04:34 -0800'", "build_style": "songplus-0113"}}

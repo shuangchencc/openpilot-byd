@@ -20,6 +20,16 @@
 
 ExitHandler do_exit;
 
+// Song PLUS: SONGPLUS_VIDEO=qcam encodes only the 526x330 qcamera.ts of
+// the narrow road camera (~1.4 MB/min) instead of fcamera/ecamera (~150 MB/min), so the video fits a
+// small storage and offload budget. Any other value, or none, keeps upstream's full list.
+const LogCameraInfo songplus_qcam_road_camera_info{
+  .thread_name = "narrow_road_cam_encoder",
+  .stream_type = VISION_STREAM_NARROW_ROAD,
+  .encoder_infos = {qcam_encoder_info}
+};
+const LogCameraInfo songplus_qcam_cameras_logged[] = {songplus_qcam_road_camera_info};
+
 struct EncoderdState {
   int max_waiting = 0;
 
@@ -179,7 +189,12 @@ void encoderd_thread(const LogCameraInfo (&cameras)[N]) {
     for (auto stream : streams) {
       auto it = std::find_if(std::begin(cameras), std::end(cameras),
                              [stream](auto &cam) { return cam.stream_type == stream; });
-      assert(it != std::end(cameras));
+      if (it == std::end(cameras)) {
+        // only a reduced list (songplus_qcam_cameras_logged) leaves streams out; upstream's lists cover all
+        assert(N < std::size(cameras_logged));
+        LOGW("camera stream %d not encoded (reduced camera list)", (int)stream);
+        continue;
+      }
       ++s.max_waiting;
       encoder_threads.push_back(std::thread(encoder_thread, &s, *it));
     }
@@ -235,7 +250,13 @@ int main(int argc, char* argv[]) {
       LOGE("Argument '%s' is not supported", arg1.c_str());
     }
   } else {
-    encoderd_thread(cameras_logged);
+    const char *video = getenv("SONGPLUS_VIDEO");
+    if (video != nullptr && std::string(video) == "qcam") {
+      LOGW("SONGPLUS_VIDEO=qcam: encoding qcamera.ts only");
+      encoderd_thread(songplus_qcam_cameras_logged);
+    } else {
+      encoderd_thread(cameras_logged);
+    }
   }
   return 0;
 }

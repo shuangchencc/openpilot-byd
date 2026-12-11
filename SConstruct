@@ -269,7 +269,13 @@ Export('messaging')
 
 
 # Build other submodules
-SConscript(['panda/SConscript'])
+# Song PLUS: the red panda keeps the firmware it was flashed with. panda/board/obj/panda_h7.bin.signed and
+# bootstub.panda_h7.bin are carried over from the running tree, built from opendbc/safety as it is in this tree.
+# Rebuilding here would give a different signature, and pandad would then wait for a flash forever (it never flashes
+# without PANDAD_ALLOW_FLASH=1). The panda firmware of this tree's panda/ also no longer builds against that safety code.
+# Set SONGPLUS_BUILD_PANDA_FW=1 only on an attended flash day, after byd.h is ported to the new safety core.
+if os.environ.get("SONGPLUS_BUILD_PANDA_FW") == "1":
+  SConscript(['panda/SConscript'])
 
 # Build rednose library
 SConscript(['rednose_repo/rednose/SConscript'])

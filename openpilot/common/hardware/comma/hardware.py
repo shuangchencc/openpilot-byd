@@ -324,7 +324,7 @@ class HardwareComma(HardwareBase):
     if self.amplifier is not None:
       self.amplifier.set_global_shutdown(amp_disabled=powersave_enabled)
       if not powersave_enabled:
-        self.amplifier.initialize_configuration()
+        self.amplifier.initialize_configuration(self.get_device_type())
 
     # *** CPU config ***
 
@@ -362,7 +362,8 @@ class HardwareComma(HardwareBase):
 
   def initialize_hardware(self):
     if self.amplifier is not None:
-      self.amplifier.initialize_configuration()
+      # device type picks the tici tuning on a comma three (see amplifier.py TICI_CONFIG)
+      self.amplifier.initialize_configuration(self.get_device_type())
 
     # Allow hardwared to write engagement status to kmsg
     subprocess.run("sudo chmod a+w /dev/kmsg", shell=True)
@@ -412,7 +413,20 @@ class HardwareComma(HardwareBase):
     ms = self.get_modem_state()
     return ms.get('tx_bytes', -1), ms.get('rx_bytes', -1)
 
+  def _refuse_internal_panda_gpio(self, what: str) -> None:
+    # On this device (comma three-class hardware, device type tici) GPIO 124/134 drive the
+    # internal F4 "dos" panda. Our panda firmware is H7-only, and the dos must never be reset,
+    # pushed into its ST bootloader or flashed; pandad.py drives only the red panda, by serial.
+    # Once, the upstream hardware test tests/test_amplifier.py was run through unittest
+    # on the device. OpenpilotTestCase bridges setup_method/teardown_method, so it reset the
+    # dos through this method (the kernel logged a USB re-enumeration). Refuse loudly instead,
+    # so no test or tool can do it again.
+    if self.get_device_type() == "tici":
+      raise RuntimeError(f"{what} refused on tici: GPIO 124/134 drive the internal F4 dos panda, "
+                         "which must never be reset or flashed (see pandad.py)")
+
   def reset_internal_panda(self):
+    self._refuse_internal_panda_gpio("reset_internal_panda")
     gpio_init(GPIO.STM_RST_N, True)
     gpio_init(GPIO.STM_BOOT0, True)
 
@@ -422,6 +436,7 @@ class HardwareComma(HardwareBase):
     gpio_set(GPIO.STM_RST_N, False)
 
   def recover_internal_panda(self):
+    self._refuse_internal_panda_gpio("recover_internal_panda")
     gpio_init(GPIO.STM_RST_N, True)
     gpio_init(GPIO.STM_BOOT0, True)
 
@@ -431,6 +446,13 @@ class HardwareComma(HardwareBase):
     gpio_set(GPIO.STM_RST_N, False)
     time.sleep(0.01)
     gpio_set(GPIO.STM_BOOT0, False)
+
+  def booted(self):
+    # this normally boots within 8s, but on rare occasions takes 30+s
+    encoder_state = sudo_read("/sys/kernel/debug/msm_vidc/core0/info")
+    if "Core state: 0" in encoder_state and (time.monotonic() < 60*2):
+      return False
+    return True
 
 if __name__ == "__main__":
   t = HardwareComma()

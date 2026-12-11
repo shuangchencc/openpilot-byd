@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import signal
 import sys
 import threading
 import time
@@ -27,6 +28,19 @@ def set_core_affinity(cores: set[int]):
       pass
 
 
+def block_msgq_wakeups():
+  """Song PLUS: keep msgq's reader wake-ups off this process's threads.
+
+  msgq sends a SIGUSR2 to every reader thread on every publish (msgq.cc thread_signal), so the renderer, which made
+  the ~20 subscribers at import, takes one for each carState, selfdriveState, modelV2, ... message: hundreds a second.
+  It never waits on msgq (every read here has timeout 0), so they only interrupt whatever it is in, e.g. the SDE
+  rotator's dqbuf wait on AGNOS 12.4, which logs "sde_rotator fail dqbuf r:-512" each time. Blocked, a wake-up stays
+  pending instead. Threads started after this inherit the mask; the one that waits on msgq (the feedback recorder's
+  audio reader, timeout 100 ms) then wakes on its timeout, and msgq_poll checks its queues after every sleep.
+  """
+  signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR2})
+
+
 def main():
   cores = {5, }
   # the threads it starts don't inherit realtime priority, so they can't hold off the renderer
@@ -39,6 +53,8 @@ def main():
       pass
   # a thread waiting for the GIL takes it from the one holding it after this long
   sys.setswitchinterval(0.001)
+  if COMMA_HARDWARE:
+    block_msgq_wakeups()
 
   gui_app.init_window("UI")
   if BIG_UI:
