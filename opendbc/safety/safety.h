@@ -1,7 +1,4 @@
-#ifndef SAFETY_H
-#define SAFETY_H
-
-#include <stddef.h>
+#pragma once
 
 #include "opendbc/safety/helpers.h"
 #include "opendbc/safety/lateral.h"
@@ -35,99 +32,114 @@
 #include "opendbc/safety/modes/byd.h"
 #include "opendbc/safety/modes/hyundai_canfd.h"
 
-static bool GET_BIT(const CANPacket_t *msg, uint32_t b) {
-  return ((msg->data[b / 8U] >> (b % 8U)) & 0x1U) != 0U;
-}
-
-static uint32_t GET_BYTES_LE(const CANPacket_t *msg, int start, int len) {
+uint32_t GET_BYTES_LE(const CANPacket_t *msg, int start, int len) {
   uint32_t ret = 0U;
   for (int i = 0; i < len; i++) {
-    const uint32_t shift = (uint32_t)i * 8U;
+    const uint32_t shift = i * 8;
     ret |= (((uint32_t)msg->data[start + i]) << shift);
   }
   return ret;
 }
 
-// Read up to four bytes in big-endian order.
-static uint32_t GET_BYTES_BE(const CANPacket_t *msg, int start, int len) {
-  uint32_t ret = 0U;
-  for (int i = 0; i < len; i++) {
-    ret = (ret << 8) | (uint32_t)msg->data[start + i];
-  }
-  return ret;
-}
-
 // Read up to eight bytes in little-endian order, without alignment assumptions.
-static uint64_t GET_BYTES_64_LE(const CANPacket_t *msg, int start, int len) {
+uint64_t GET_BYTES_64_LE(const CANPacket_t *msg, int start, int len) {
   uint64_t ret = 0U;
   for (int i = 0; i < len; i++) {
-    const uint32_t shift = (uint32_t)i * 8U;
+    const uint32_t shift = i * 8;
     ret |= ((uint64_t)msg->data[start + i]) << shift;
   }
   return ret;
 }
 
-static const int MAX_WRONG_COUNTERS = 5;
+const int MAX_WRONG_COUNTERS = 5;
 
-// UM2331 CPU_SM_2 and RAM_SM_3: rx, tx, fwd and tick run on two copies of the state and config and compare the decisions, the tick also compares the copies
-SafetyCopy safety_a = {.setup = {.current_hooks = &nooutput_hooks}};
-SafetyCopy safety_b = {.setup = {.current_hooks = &nooutput_hooks}};
-SafetyCopy *current_copy = &safety_a;
-bool safety_redundancy_fault = false;
+// This can be set by the safety hooks
+bool controls_allowed = false;
+bool relay_malfunction = false;
+bool gas_pressed = false;
+bool gas_pressed_prev = false;
+bool brake_pressed = false;
+bool brake_pressed_prev = false;
+// set by a safety mode while the driver has engaged lateral control alone with a key of the car's:
+// the brake does not end the controls then (byd.h, the Song Plus lateral key). Reset with the mode.
+bool brake_keeps_controls = false;
+bool regen_braking = false;
+bool regen_braking_prev = false;
+bool steering_disengage;
+bool steering_disengage_prev;
+bool cruise_engaged_prev = false;
+struct sample_t vehicle_speed;
+struct sample_t vehicle_speed_2;
+bool vehicle_moving = false;
+bool acc_main_on = false;  // referred to as "ACC off" in ISO 15622:2018
+int cruise_button_prev = 0;
+bool safety_rx_checks_invalid = false;
+
+// for safety modes with torque steering control
+int desired_torque_last = 0;       // last desired steer torque
+int rt_torque_last = 0;            // last desired torque for real time check
+int valid_steer_req_count = 0;     // counter for steer request bit matching non-zero torque
+int invalid_steer_req_count = 0;   // counter to allow multiple frames of mismatching torque request bit
+struct sample_t torque_meas;       // last 6 motor torques produced by the eps
+struct sample_t torque_driver;     // last 6 driver torques measured
+uint32_t ts_torque_check_last = 0;
+uint32_t ts_steer_req_mismatch_last = 0;  // last timestamp steer req was mismatched with torque
+
+// state for controls_allowed timeout logic
+bool heartbeat_engaged = false;             // openpilot enabled, passed in heartbeat USB command
+uint32_t heartbeat_engaged_mismatches = 0;  // count of mismatches between heartbeat_engaged and controls_allowed
+
+// for safety modes with angle steering control
+uint32_t rt_angle_msgs = 0;
+uint32_t ts_angle_check_last = 0;
+int desired_angle_last = 0;
+struct sample_t angle_meas;         // last 6 steer angles
+
+// for safety modes with curvature steering control
+CurvatureSteeringState curvature_state;
+
+
+int alternative_experience = 0;
+
+// time since safety mode has been changed
+uint32_t safety_mode_cnt = 0U;
+
+uint16_t current_safety_mode = SAFETY_SILENT;
+uint16_t current_safety_param = 0;
+static const safety_hooks *current_hooks = &nooutput_hooks;
+safety_config current_safety_config;
 
 static void generic_rx_checks(void);
 static void stock_ecu_check(bool stock_ecu_detected);
 
-static bool safety_states_equal(void) {
-  const uint8_t *a = (const uint8_t *)&safety_a;
-  const uint8_t *b = (const uint8_t *)&safety_b;
-  bool equal = true;
-  for (uint32_t i = 0U; i < sizeof(SafetyCopy); i++) {
-    if (a[i] != b[i]) {
-      equal = false;
-    }
-  }
-  return equal;
-}
-
-// TODO: block on a mismatch
-static bool safety_redundancy_check(bool same) {
-  if (!same) {
-    safety_b = safety_a;
-    safety_redundancy_fault = true;
-  }
-  return same;
-}
-
-static bool is_msg_valid(int index) {
+static bool is_msg_valid(RxCheck addr_list[], int index) {
   bool valid = true;
   if (index != -1) {
-    const RxStatus *status = &safety.rx_status[index];
-    if (!status->valid_checksum || !status->valid_quality_flag || (status->wrong_counters >= MAX_WRONG_COUNTERS)) {
+    if (!addr_list[index].status.valid_checksum || !addr_list[index].status.valid_quality_flag || (addr_list[index].status.wrong_counters >= MAX_WRONG_COUNTERS)) {
       valid = false;
+      controls_allowed = false;
     }
   }
   return valid;
 }
 
-static int get_addr_check_index(const CANPacket_t *msg, const RxCheck addr_list[], const int len) {
+static int get_addr_check_index(const CANPacket_t *msg, RxCheck addr_list[], const int len) {
   int index = -1;
   for (int i = 0; i < len; i++) {
-    RxStatus *status = &safety.rx_status[i];
     // if multiple msgs are allowed, determine which one is present on the bus
-    if (!status->msg_seen) {
-      for (uint8_t j = 0U; (j < MAX_ADDR_CHECK_MSGS) && (addr_list[i].msg[j].addr != 0U); j++) {
+    if (!addr_list[i].status.msg_seen) {
+      for (uint8_t j = 0U; (j < MAX_ADDR_CHECK_MSGS) && (addr_list[i].msg[j].addr != 0); j++) {
         if (msg_matches(msg, addr_list[i].msg[j].addr, addr_list[i].msg[j].bus, addr_list[i].msg[j].len)) {
-          status->index = j;
-          status->msg_seen = true;
+          addr_list[i].status.index = j;
+          addr_list[i].status.msg_seen = true;
           break;
         }
       }
     }
 
-    if (status->msg_seen) {
-      const CanMsgCheck *m = &addr_list[i].msg[status->index];
-      if (msg_matches(msg, m->addr, m->bus, m->len)) {
+    if (addr_list[i].status.msg_seen) {
+      int idx = addr_list[i].status.index;
+      if (msg_matches(msg, addr_list[i].msg[idx].addr, addr_list[i].msg[idx].bus, addr_list[i].msg[idx].len)) {
         index = i;
         break;
       }
@@ -136,61 +148,64 @@ static int get_addr_check_index(const CANPacket_t *msg, const RxCheck addr_list[
   return index;
 }
 
-static void update_counter(RxStatus *status, const CanMsgCheck *m, uint8_t counter) {
-  uint8_t expected_counter = (status->last_counter + 1U) % (m->max_counter + 1U);
-  status->wrong_counters += (expected_counter == counter) ? -1 : 1;
-  status->wrong_counters = safety_clamp_int(status->wrong_counters, 0, MAX_WRONG_COUNTERS);
-  status->last_counter = counter;
+static void update_addr_timestamp(RxCheck addr_list[], int index) {
+  if (index != -1) {
+    uint32_t ts = microsecond_timer_get();
+    addr_list[index].status.last_timestamp = ts;
+  }
+}
+
+static void update_counter(RxCheck addr_list[], int index, uint8_t counter) {
+  if (index != -1) {
+    uint8_t expected_counter = (addr_list[index].status.last_counter + 1U) % (addr_list[index].msg[addr_list[index].status.index].max_counter + 1U);
+    addr_list[index].status.wrong_counters += (expected_counter == counter) ? -1 : 1;
+    addr_list[index].status.wrong_counters = SAFETY_CLAMP(addr_list[index].status.wrong_counters, 0, MAX_WRONG_COUNTERS);
+    addr_list[index].status.last_counter = counter;
+  }
 }
 
 static bool rx_msg_safety_check(const CANPacket_t *msg,
                                 const safety_config *cfg,
-                                const safety_hooks *hooks) {
+                                const safety_hooks *safety_hooks) {
 
   int index = get_addr_check_index(msg, cfg->rx_checks, cfg->rx_checks_len);
+  update_addr_timestamp(cfg->rx_checks, index);
 
   if (index != -1) {
-    RxStatus *status = &safety.rx_status[index];
-    const CanMsgCheck *m = &cfg->rx_checks[index].msg[status->index];
-    status->last_timestamp = safety_ts;
-
-    // the hooks are set for every check that isn't ignored, see TestSafetyConfigs
     // checksum check
-    if (m->ignore_checksum) {
-      status->valid_checksum = true;
+    if ((safety_hooks->get_checksum != NULL) && (safety_hooks->compute_checksum != NULL) && !cfg->rx_checks[index].msg[cfg->rx_checks[index].status.index].ignore_checksum) {
+      uint32_t checksum = safety_hooks->get_checksum(msg);
+      uint32_t checksum_comp = safety_hooks->compute_checksum(msg);
+      cfg->rx_checks[index].status.valid_checksum = checksum_comp == checksum;
     } else {
-      uint32_t checksum = hooks->get_checksum(msg);
-      uint32_t checksum_comp = hooks->compute_checksum(msg);
-      status->valid_checksum = checksum_comp == checksum;
+      cfg->rx_checks[index].status.valid_checksum = cfg->rx_checks[index].msg[cfg->rx_checks[index].status.index].ignore_checksum;
     }
 
     // counter check
-    if (m->ignore_counter) {
-      status->wrong_counters = 0;
+    if ((safety_hooks->get_counter != NULL) && (cfg->rx_checks[index].msg[cfg->rx_checks[index].status.index].max_counter > 0U)) {
+      uint8_t counter = safety_hooks->get_counter(msg);
+      update_counter(cfg->rx_checks, index, counter);
     } else {
-      uint8_t counter = hooks->get_counter(msg);
-      update_counter(status, m, counter);
+      cfg->rx_checks[index].status.wrong_counters = cfg->rx_checks[index].msg[cfg->rx_checks[index].status.index].ignore_counter ? 0 : MAX_WRONG_COUNTERS;
     }
 
     // quality flag check
-    if (m->ignore_quality_flag) {
-      status->valid_quality_flag = true;
+    if ((safety_hooks->get_quality_flag_valid != NULL) && !cfg->rx_checks[index].msg[cfg->rx_checks[index].status.index].ignore_quality_flag) {
+      cfg->rx_checks[index].status.valid_quality_flag = safety_hooks->get_quality_flag_valid(msg);
     } else {
-      status->valid_quality_flag = hooks->get_quality_flag_valid(msg);
+      cfg->rx_checks[index].status.valid_quality_flag = cfg->rx_checks[index].msg[cfg->rx_checks[index].status.index].ignore_quality_flag;
     }
   }
-  bool valid = is_msg_valid(index);
-  if (!valid) {
-    exit_controls();
-  }
-  return valid;
+  return is_msg_valid(cfg->rx_checks, index);
 }
 
-static bool rx_hook_copy(const CANPacket_t *msg) {
-  bool valid = rx_msg_safety_check(msg, &safety_setup.current_safety_config, safety_setup.current_hooks);
-  bool whitelisted = get_addr_check_index(msg, safety_setup.current_safety_config.rx_checks, safety_setup.current_safety_config.rx_checks_len) != -1;
+bool safety_rx_hook(const CANPacket_t *msg) {
+  bool controls_allowed_prev = controls_allowed;
+
+  bool valid = rx_msg_safety_check(msg, &current_safety_config, current_hooks);
+  bool whitelisted = get_addr_check_index(msg, current_safety_config.rx_checks, current_safety_config.rx_checks_len) != -1;
   if (valid && whitelisted) {
-    safety_setup.current_hooks->rx(msg);
+    current_hooks->rx(msg);
   }
 
   // Handles gas, brake, and regen paddle
@@ -199,12 +214,17 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
   // the relay malfunction hook runs on all incoming rx messages.
   // check all applicable tx msgs for liveness on sending bus.
   // used to detect a relay malfunction or control messages from disabled ECUs like the radar
-  const uint32_t addr = msg->addr;
-  for (int i = 0; i < safety_setup.current_safety_config.tx_msgs_len; i++) {
-    const CanMsg *m = &safety_setup.current_safety_config.tx_msgs[i];
+  const int addr = msg->addr;
+  for (int i = 0; i < current_safety_config.tx_msgs_len; i++) {
+    const CanMsg *m = &current_safety_config.tx_msgs[i];
     if (m->check_relay) {
       stock_ecu_check((m->addr == addr) && (m->bus == msg->bus));
     }
+  }
+
+  // reset mismatches on rising edge of controls_allowed to avoid rare race condition
+  if (controls_allowed && !controls_allowed_prev) {
+    heartbeat_engaged_mismatches = 0;
   }
 
   return valid;
@@ -221,18 +241,18 @@ static bool tx_msg_safety_check(const CANPacket_t *msg, const CanMsg msg_list[],
   return whitelisted;
 }
 
-static bool tx_hook_copy(CANPacket_t *msg) {
-  bool whitelisted = tx_msg_safety_check(msg, safety_setup.current_safety_config.tx_msgs, safety_setup.current_safety_config.tx_msgs_len);
-  if ((safety_setup.current_safety_mode == SAFETY_ALLOUTPUT) || (safety_setup.current_safety_mode == SAFETY_ELM327)) {
+bool safety_tx_hook(CANPacket_t *msg) {
+  bool whitelisted = tx_msg_safety_check(msg, current_safety_config.tx_msgs, current_safety_config.tx_msgs_len);
+  if ((current_safety_mode == SAFETY_ALLOUTPUT) || (current_safety_mode == SAFETY_ELM327)) {
     whitelisted = true;
   }
 
   bool safety_allowed = false;
   if (whitelisted) {
-    safety_allowed = safety_setup.current_hooks->tx(msg);
+    safety_allowed = current_hooks->tx(msg);
   }
 
-  return !safety.relay_malfunction && whitelisted && safety_allowed;
+  return !relay_malfunction && whitelisted && safety_allowed;
 }
 
 static int get_fwd_bus(int bus_num) {
@@ -247,79 +267,114 @@ static int get_fwd_bus(int bus_num) {
   return destination_bus;
 }
 
-static int fwd_hook_copy(int bus_num, int addr) {
-  bool blocked = safety.relay_malfunction || safety_setup.current_safety_config.disable_forwarding;
+int safety_fwd_hook(int bus_num, int addr) {
+  bool blocked = relay_malfunction || current_safety_config.disable_forwarding;
 
   // Block messages that are being checked for relay malfunctions. Safety modes can opt out of this
   // in the case of selective AEB forwarding
   const int destination_bus = get_fwd_bus(bus_num);
   if (!blocked) {
-    for (int i = 0; i < safety_setup.current_safety_config.tx_msgs_len; i++) {
-      const CanMsg *m = &safety_setup.current_safety_config.tx_msgs[i];
-      if (m->check_relay && !m->disable_static_blocking && (m->addr == (uint32_t)addr) && (m->bus == (unsigned int)destination_bus)) {
+    for (int i = 0; i < current_safety_config.tx_msgs_len; i++) {
+      const CanMsg *m = &current_safety_config.tx_msgs[i];
+      if (m->check_relay && !m->disable_static_blocking && (m->addr == addr) && (m->bus == (unsigned int)destination_bus)) {
         blocked = true;
         break;
       }
     }
   }
 
-  if (!blocked && (safety_setup.current_hooks->fwd != NULL)) {
-    blocked = safety_setup.current_hooks->fwd(bus_num, addr);
+  if (!blocked && (current_hooks->fwd != NULL)) {
+    blocked = current_hooks->fwd(bus_num, addr);
   }
 
   return blocked ? -1 : destination_bus;
 }
 
-static void tick_copy(void) {
-  safety.safety_mode_cnt += 1U;
-
-  bool rx_checks_invalid = false;
-  uint32_t ts = safety_ts;
-  for (int i=0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
-    RxStatus *status = &safety.rx_status[i];
-    uint32_t elapsed_time = safety_get_ts_elapsed(ts, status->last_timestamp);
-    // lagging after 1s, at least 10 missed messages since RX checks are >= 10Hz (see TestSafetyConfigs)
-    // 2s of lag is worst case, since the function is called at 1Hz
-    status->lagging = elapsed_time > 1000000U;
-    if (status->lagging || !is_msg_valid(i)) {
-      rx_checks_invalid = true;
-      exit_controls();
+// Given a CRC-8 poly, generate a static lookup table to use with a fast CRC-8
+// algorithm. Called at init time for safety modes using CRC-8.
+void gen_crc_lookup_table_8(uint8_t poly, uint8_t crc_lut[]) {
+  for (uint16_t i = 0U; i <= 0xFFU; i++) {
+    uint8_t crc = (uint8_t)i;
+    for (int j = 0; j < 8; j++) {
+      if ((crc & 0x80U) != 0U) {
+        crc = (uint8_t)((crc << 1) ^ poly);
+      } else {
+        crc <<= 1;
+      }
     }
+    crc_lut[i] = crc;
   }
-
-  safety.safety_rx_checks_invalid = rx_checks_invalid;
 }
 
-static void heartbeat_check_copy(void) {
-  // exit controls allowed if unused by openpilot for a few seconds
-  if (safety.controls_allowed && !safety.heartbeat_engaged) {
-    safety.heartbeat_engaged_mismatches += 1U;
-    if (safety.heartbeat_engaged_mismatches >= 3U) {
-      exit_controls();
+void gen_crc_lookup_table_16(uint16_t poly, uint16_t crc_lut[]) {
+  for (uint16_t i = 0; i < 256U; i++) {
+    uint16_t crc = i << 8U;
+    for (uint16_t j = 0; j < 8U; j++) {
+      if ((crc & 0x8000U) != 0U) {
+        crc = (uint16_t)((crc << 1) ^ poly);
+      } else {
+        crc <<= 1;
+      }
     }
-  } else {
-    safety.heartbeat_engaged_mismatches = 0U;
+    crc_lut[i] = crc;
   }
+}
+
+// 1Hz safety function called by main. Now just a check for lagging safety messages
+void safety_tick(void) {
+  const uint8_t MAX_MISSED_MSGS = 10U;
+  bool rx_checks_invalid = false;
+  uint32_t ts = microsecond_timer_get();
+  for (int i=0; i < current_safety_config.rx_checks_len; i++) {
+    if (current_safety_config.rx_checks[i].msg[current_safety_config.rx_checks[i].status.index].event_frame) {
+      // checked for checksum and counter as it arrives (as configured), never for being late
+      current_safety_config.rx_checks[i].status.lagging = false;
+      continue;
+    }
+    uint32_t elapsed_time = safety_get_ts_elapsed(ts, current_safety_config.rx_checks[i].status.last_timestamp);
+    // lag threshold is max of: 1s and MAX_MISSED_MSGS * expected timestep.
+    // Quite conservative to not risk false triggers.
+    // 2s of lag is worse case, since the function is called at 1Hz
+    uint32_t frequency = current_safety_config.rx_checks[i].msg[current_safety_config.rx_checks[i].status.index].frequency;
+    uint32_t timestep = 1e6 / frequency;
+    bool lagging = elapsed_time > SAFETY_MAX(timestep * MAX_MISSED_MSGS, 1e6);
+    current_safety_config.rx_checks[i].status.lagging = lagging;
+
+    // enforce minimum frequency for safety-relevant messages
+    bool frequency_invalid = frequency < 10U;
+    if (lagging || frequency_invalid || !is_msg_valid(current_safety_config.rx_checks, i)) {
+      rx_checks_invalid = true;
+      controls_allowed = false;
+    }
+  }
+
+  safety_rx_checks_invalid = rx_checks_invalid;
 }
 
 static void relay_malfunction_set(void) {
-  safety.relay_malfunction = true;
-}
-
-// exit controls on rising edge of a press, or on any press when while_held
-static void disengage_on_press(bool pressed, bool *pressed_prev, bool while_held) {
-  if (pressed && (!*pressed_prev || while_held)) {
-    exit_controls();
-  }
-  *pressed_prev = pressed;
+  relay_malfunction = true;
 }
 
 static void generic_rx_checks(void) {
-  safety.gas_pressed_prev = safety.gas_pressed;
-  // brake and regen also exit controls while held and moving
-  disengage_on_press(safety.brake_pressed, &safety.brake_pressed_prev, safety.vehicle_moving);
-  disengage_on_press(safety.regen_braking, &safety.regen_braking_prev, safety.vehicle_moving);
-  disengage_on_press(safety.steering_disengage, &safety.steering_disengage_prev, false);
+  gas_pressed_prev = gas_pressed;
+
+  // exit controls on rising edge of brake press
+  if (brake_pressed && (!brake_pressed_prev || vehicle_moving) && !brake_keeps_controls) {
+    controls_allowed = false;
+  }
+  brake_pressed_prev = brake_pressed;
+
+  // exit controls on rising edge of regen paddle
+  if (regen_braking && (!regen_braking_prev || vehicle_moving)) {
+    controls_allowed = false;
+  }
+  regen_braking_prev = regen_braking;
+
+  // exit controls on rising edge of steering override/disengage
+  if (steering_disengage && !steering_disengage_prev) {
+    controls_allowed = false;
+  }
+  steering_disengage_prev = steering_disengage;
 }
 
 static void stock_ecu_check(bool stock_ecu_detected) {
@@ -327,163 +382,126 @@ static void stock_ecu_check(bool stock_ecu_detected) {
   const uint32_t RELAY_TRNS_TIMEOUT = 1U;
 
   // check if stock ECU is on bus broken by car harness
-  if ((safety.safety_mode_cnt > RELAY_TRNS_TIMEOUT) && stock_ecu_detected) {
+  if ((safety_mode_cnt > RELAY_TRNS_TIMEOUT) && stock_ecu_detected) {
     relay_malfunction_set();
   }
 }
 
-// the hooks of each safety mode, defined in its header
-// cppcheck-suppress misra-c2012-8.9; at block scope, 8.9 would instead ask for every mode's hooks to be defined in set_hooks_copy
-static const safety_hook_config safety_hook_registry[] = {
-  {SAFETY_SILENT, &nooutput_hooks},
-  {SAFETY_HONDA_NIDEC, &honda_nidec_hooks},
-  {SAFETY_TOYOTA, &toyota_hooks},
-  {SAFETY_ELM327, &elm327_hooks},
-  {SAFETY_GM, &gm_hooks},
-  {SAFETY_HONDA_BOSCH, &honda_bosch_hooks},
-  {SAFETY_HYUNDAI, &hyundai_hooks},
-  {SAFETY_CHRYSLER, &chrysler_hooks},
-  {SAFETY_SUBARU, &subaru_hooks},
-  {SAFETY_VOLKSWAGEN_MQB, &volkswagen_mqb_hooks},
-  {SAFETY_VOLKSWAGEN_MEB, &volkswagen_meb_hooks},
-  {SAFETY_NISSAN, &nissan_hooks},
-  {SAFETY_NOOUTPUT, &nooutput_hooks},
-  {SAFETY_HYUNDAI_LEGACY, &hyundai_legacy_hooks},
-  {SAFETY_MAZDA, &mazda_hooks},
-  {SAFETY_BODY, &body_hooks},
-  {SAFETY_FORD, &ford_hooks},
-  {SAFETY_RIVIAN, &rivian_hooks},
-  {SAFETY_TESLA, &tesla_hooks},
-  {SAFETY_HYUNDAI_CANFD, &hyundai_canfd_hooks},
-#ifdef ALLOW_DEBUG
-  {SAFETY_MG, &mg_hooks},
-  {SAFETY_CHRYSLER_CUSW, &chrysler_cusw_hooks},
-  {SAFETY_PSA, &psa_hooks},
-  {SAFETY_BYD, &byd_hooks},
-  {SAFETY_SUBARU_PREGLOBAL, &subaru_preglobal_hooks},
-  {SAFETY_VOLKSWAGEN_MLB, &volkswagen_mlb_hooks},
-  {SAFETY_VOLKSWAGEN_PQ, &volkswagen_pq_hooks},
-  {SAFETY_ALLOUTPUT, &alloutput_hooks},
-#endif
-};
-
-static int set_hooks_copy(uint16_t mode, uint16_t param) {
-  // reset state set by safety mode
-  safety = (SafetyState){
-    .heartbeat_engaged = safety.heartbeat_engaged,
-    .heartbeat_engaged_mismatches = safety.heartbeat_engaged_mismatches,
-  };
-
-  safety_config cfg = {0};
-
-  int set_status = -1;  // not set
-  int hook_config_count = SAFETY_ARRAY_LEN(safety_hook_registry);
-  for (int i = 0; i < hook_config_count; i++) {
-    if (safety_hook_registry[i].id == mode) {
-      safety_setup.current_hooks = safety_hook_registry[i].hooks;
-      safety_setup.current_safety_mode = mode;
-      safety_setup.current_safety_param = param;
-      cfg = safety_setup.current_hooks->init(param);
-      set_status = 0;  // set
-    }
-  }
-
-  // by field, the copies are compared by byte and the padding of cfg is unspecified
-  safety_setup.current_safety_config.rx_checks = cfg.rx_checks;
-  safety_setup.current_safety_config.rx_checks_len = cfg.rx_checks_len;
-  safety_setup.current_safety_config.tx_msgs = cfg.tx_msgs;
-  safety_setup.current_safety_config.tx_msgs_len = cfg.tx_msgs_len;
-  safety_setup.current_safety_config.disable_forwarding = cfg.disable_forwarding;
-  return set_status;
+static void relay_malfunction_reset(void) {
+  relay_malfunction = false;
 }
 
-// B runs first, so safety is A again once a hook returns
-bool safety_rx_hook(const CANPacket_t *msg) {
-  safety_ts = microsecond_timer_get();
-  current_copy = &safety_b;
-  bool valid_b = rx_hook_copy(msg);
-  current_copy = &safety_a;
-  bool valid = rx_hook_copy(msg);
-  (void)safety_redundancy_check(valid == valid_b);
-  return valid;
-}
-
-bool safety_tx_hook(CANPacket_t *msg) {
-  safety_ts = microsecond_timer_get();
-  current_copy = &safety_b;
-  bool allowed_b = tx_hook_copy(msg);
-  current_copy = &safety_a;
-  bool allowed = tx_hook_copy(msg);
-  (void)safety_redundancy_check(allowed == allowed_b);
-  return allowed;
-}
-
-int safety_fwd_hook(int bus_num, int addr) {
-  current_copy = &safety_b;
-  int destination_bus_b = fwd_hook_copy(bus_num, addr);
-  current_copy = &safety_a;
-  int destination_bus = fwd_hook_copy(bus_num, addr);
-  (void)safety_redundancy_check(destination_bus == destination_bus_b);
-  return destination_bus;
-}
-
-// 1Hz safety function called by main
-void safety_tick(void) {
-  safety_ts = microsecond_timer_get();
-  current_copy = &safety_b;
-  tick_copy();
-  current_copy = &safety_a;
-  tick_copy();
-  (void)safety_redundancy_check(safety_states_equal());
-}
-
-void safety_heartbeat(bool engaged) {
-  safety_a.state.heartbeat_engaged = engaged;
-  safety_b.state.heartbeat_engaged = engaged;
-}
-
-void safety_alternative_experience(int alt_exp) {
-  safety_a.setup.alternative_experience = alt_exp;
-  safety_b.setup.alternative_experience = alt_exp;
-}
-
-void safety_heartbeat_check(void) {
-  current_copy = &safety_b;
-  heartbeat_check_copy();
-  current_copy = &safety_a;
-  heartbeat_check_copy();
+// resets values and min/max for sample_t struct
+static void reset_sample(struct sample_t *sample) {
+  *sample = (struct sample_t){0};
 }
 
 int set_safety_hooks(uint16_t mode, uint16_t param) {
-  current_copy = &safety_b;
-  (void)set_hooks_copy(mode, param);
-  current_copy = &safety_a;
-  return set_hooks_copy(mode, param);
+  const safety_hook_config safety_hook_registry[] = {
+    {SAFETY_SILENT, &nooutput_hooks},
+    {SAFETY_HONDA_NIDEC, &honda_nidec_hooks},
+    {SAFETY_TOYOTA, &toyota_hooks},
+    {SAFETY_ELM327, &elm327_hooks},
+    {SAFETY_GM, &gm_hooks},
+    {SAFETY_HONDA_BOSCH, &honda_bosch_hooks},
+    {SAFETY_HYUNDAI, &hyundai_hooks},
+    {SAFETY_CHRYSLER, &chrysler_hooks},
+    {SAFETY_SUBARU, &subaru_hooks},
+    {SAFETY_VOLKSWAGEN_MQB, &volkswagen_mqb_hooks},
+    {SAFETY_VOLKSWAGEN_MEB, &volkswagen_meb_hooks},
+    {SAFETY_NISSAN, &nissan_hooks},
+    {SAFETY_NOOUTPUT, &nooutput_hooks},
+    {SAFETY_HYUNDAI_LEGACY, &hyundai_legacy_hooks},
+    {SAFETY_MAZDA, &mazda_hooks},
+    {SAFETY_BODY, &body_hooks},
+    {SAFETY_FORD, &ford_hooks},
+    {SAFETY_RIVIAN, &rivian_hooks},
+    {SAFETY_TESLA, &tesla_hooks},
+    {SAFETY_HYUNDAI_CANFD, &hyundai_canfd_hooks},
+#ifdef ALLOW_DEBUG
+    {SAFETY_MG, &mg_hooks},
+    {SAFETY_CHRYSLER_CUSW, &chrysler_cusw_hooks},
+    {SAFETY_PSA, &psa_hooks},
+    {SAFETY_BYD, &byd_hooks},
+    {SAFETY_SUBARU_PREGLOBAL, &subaru_preglobal_hooks},
+    {SAFETY_VOLKSWAGEN_MLB, &volkswagen_mlb_hooks},
+    {SAFETY_VOLKSWAGEN_PQ, &volkswagen_pq_hooks},
+    {SAFETY_ALLOUTPUT, &alloutput_hooks},
+#endif
+  };
+
+  // reset state set by safety mode
+  safety_mode_cnt = 0U;
+  relay_malfunction = false;
+  gas_pressed = false;
+  gas_pressed_prev = false;
+  brake_pressed = false;
+  brake_pressed_prev = false;
+  regen_braking = false;
+  regen_braking_prev = false;
+  steering_disengage = false;
+  steering_disengage_prev = false;
+  cruise_engaged_prev = false;
+  vehicle_moving = false;
+  acc_main_on = false;
+  cruise_button_prev = 0;
+  desired_torque_last = 0;
+  rt_torque_last = 0;
+  rt_angle_msgs = 0;
+  ts_angle_check_last = 0;
+  desired_angle_last = 0;
+  curvature_state = (CurvatureSteeringState){0};
+  ts_torque_check_last = 0;
+  ts_steer_req_mismatch_last = 0;
+  valid_steer_req_count = 0;
+  invalid_steer_req_count = 0;
+
+  // reset samples
+  reset_sample(&vehicle_speed);
+  reset_sample(&vehicle_speed_2);
+  reset_sample(&torque_meas);
+  reset_sample(&torque_driver);
+  reset_sample(&angle_meas);
+
+  controls_allowed = false;
+  brake_keeps_controls = false;
+  relay_malfunction_reset();
+  safety_rx_checks_invalid = false;
+
+  current_safety_config = (safety_config){0};
+
+  int set_status = -1;  // not set
+  int hook_config_count = sizeof(safety_hook_registry) / sizeof(safety_hook_config);
+  for (int i = 0; i < hook_config_count; i++) {
+    if (safety_hook_registry[i].id == mode) {
+      current_hooks = safety_hook_registry[i].hooks;
+      current_safety_mode = mode;
+      current_safety_param = param;
+      set_status = 0;  // set
+    }
+  }
+  if ((set_status == 0) && (current_hooks->init != NULL)) {
+    current_safety_config = current_hooks->init(param);
+    // reset all dynamic fields in addr struct
+    for (int j = 0; j < current_safety_config.rx_checks_len; j++) {
+      current_safety_config.rx_checks[j].status = (RxStatus){0};
+    }
+  }
+  return set_status;
 }
 
 // convert a trimmed integer to signed 32 bit int
-static int to_signed(uint32_t d, int bits) {
-  const uint32_t sign_bit = (uint32_t)1U << ((uint32_t)bits - 1U);
-  int d_signed = (int)d;
-  if (d >= sign_bit) {
-    d_signed = (int)d - (2 * (int)sign_bit);
+int to_signed(int d, int bits) {
+  int d_signed = d;
+  int max_value = (1 << SAFETY_MAX((bits - 1), 0));
+  if (d >= max_value) {
+    d_signed = d - (1 << SAFETY_MAX(bits, 0));
   }
   return d_signed;
 }
 
-// convert a magnitude and a separate sign bit to a signed int
-static int sign_magnitude(uint32_t magnitude, bool negative) {
-  const int value = (int)magnitude;
-  return negative ? -value : value;
-}
-
-// convert an offset-encoded raw value to a signed int
-static int from_offset(uint32_t raw, int offset) {
-  return (int)raw - offset;
-}
-
 // given a new sample, update the sample_t struct
-static void update_sample(struct sample_t *sample, int sample_new) {
+void update_sample(struct sample_t *sample, int sample_new) {
   for (int i = MAX_SAMPLE_VALS - 1; i > 0; i--) {
     sample->values[i] = sample->values[i-1];
   }
@@ -502,42 +520,27 @@ static void update_sample(struct sample_t *sample, int sample_new) {
   }
 }
 
-static int ROUND(float val) {
-  const float rounded = val + ((val > 0.0f) ? 0.5f : -0.5f);
-  return (int)rounded;
+int ROUND(float val) {
+  return val + ((val > 0.0) ? 0.5 : -0.5);
 }
 
-// the only writers of controls_allowed (see test_globals.py)
-// every engagement resets the heartbeat mismatches, even if controls are already allowed from one openpilot refused
-static void enter_controls(void) {
-  safety.controls_allowed = true;
-  safety.heartbeat_engaged_mismatches = 0U;
-}
-
-static void exit_controls(void) {
-  safety.controls_allowed = false;
-}
-
-static void pcm_cruise_check(bool cruise_engaged) {
+void pcm_cruise_check(bool cruise_engaged) {
   // Enter controls on rising edge of stock ACC, exit controls if stock ACC disengages
   if (!cruise_engaged) {
-    exit_controls();
+    controls_allowed = false;
   }
-  if (cruise_engaged && !safety.cruise_engaged_prev) {
-    enter_controls();
+  if (cruise_engaged && !cruise_engaged_prev) {
+    controls_allowed = true;
   }
-  safety.cruise_engaged_prev = cruise_engaged;
+  cruise_engaged_prev = cruise_engaged;
 }
 
-static void speed_mismatch_check(const float speed_2) {
+void speed_mismatch_check(const float speed_2) {
   // Disable controls if speeds from two sources are too far apart.
   // For safety modes that use speed to adjust torque or angle limits
-  // compared in vehicle_speed's integer units, so the limit is exact
-  const int MAX_SPEED_DELTA = 2 * (int)VEHICLE_SPEED_FACTOR;  // 2 m/s
-  const int speed_delta = ROUND(speed_2 * VEHICLE_SPEED_FACTOR) - safety.vehicle_speed.values[0];
-  if (safety_max_limit_check(speed_delta, MAX_SPEED_DELTA, -MAX_SPEED_DELTA)) {
-    exit_controls();
+  const float MAX_SPEED_DELTA = 2.0;  // m/s
+  bool is_invalid_speed = SAFETY_ABS(speed_2 - ((float)vehicle_speed.values[0] / VEHICLE_SPEED_FACTOR)) > MAX_SPEED_DELTA;
+  if (is_invalid_speed) {
+    controls_allowed = false;
   }
 }
-
-#endif  // SAFETY_H
